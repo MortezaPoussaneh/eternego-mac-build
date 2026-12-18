@@ -4,7 +4,7 @@
 # into a throwaway public repo on GitHub that holds nothing else. The run fetches the tagged source
 # from our forge, runs the test suite, builds and signs the app with Apple's own tools, notarizes
 # and staples the dmg, installs it the way a person would and checks that the dashboard answers,
-# then attaches Eternego.dmg, its .sha256 and mac-test.md to a release of the throwaway repo. From
+# then attaches Eternego.dmg and its .sha256, and from a parallel job mac-test.md, to a release of the throwaway repo. From
 # there they are downloaded, checked, and published on the forge (ci/release.md). Then the repo is
 # deleted, and its secrets with it.
 #
@@ -43,9 +43,12 @@ permissions:
   contents: write
 
 jobs:
-  mac:
+  # GitHub's Macs take about 35 s to start each process (runner-images#14181, closed unfixed), so the
+  # suite, which starts one per isolated test, runs for an hour or more: it gets a job of its own and
+  # the build no longer waits for it. Both attach their results to the same release.
+  build:
     runs-on: macos-15
-    timeout-minutes: 150
+    timeout-minutes: 120
     env:
       TAG: ${{ inputs.tag }}
       COMMIT: ${{ inputs.commit }}
@@ -81,23 +84,6 @@ jobs:
           echo "$PYTHON_PKG_SHA256  $pkg" | shasum -a 256 -c -
           sudo installer -pkg "$pkg" -target / >/dev/null
           echo "PY=/Library/Frameworks/Python.framework/Versions/${PYTHON_VERSION%.*}/bin/python${PYTHON_VERSION%.*}" >> "$GITHUB_ENV"
-
-      - name: Run the test suite (the macOS release gate)
-        working-directory: src
-        run: |
-          set -uo pipefail
-          "$PY" -m venv "$RUNNER_TEMP/test-venv"
-          "$RUNNER_TEMP/test-venv/bin/pip" install --quiet -c constraints.txt pip
-          "$RUNNER_TEMP/test-venv/bin/pip" install --quiet -c constraints.txt --build-constraint constraints.txt -e . -e ../runner
-          # Streamed, so a test that hangs shows its name in the live log; a watchdog ends the run after 40 minutes.
-          ( sleep 2400; pkill -f test-runner ) & watchdog=$!
-          "$RUNNER_TEMP/test-venv/bin/test-runner" 2>&1 | tee "$RUNNER_TEMP/test.log"; rc=${PIPESTATUS[0]}
-          kill "$watchdog" 2>/dev/null || true
-          status=$([ $rc = 0 ] && echo pass || echo fail)
-          { printf '# mac test — %s\n\n- commit: `%s`\n- runner: macos-15 (GitHub) / Python %s\n\n```\n' "$status" "$COMMIT" "$PYTHON_VERSION"
-            tail -n 40 "$RUNNER_TEMP/test.log"; printf '\n```\n'; } > "$GITHUB_WORKSPACE/mac-test.md"
-          tail -n 5 "$RUNNER_TEMP/test.log"
-          [ $rc = 0 ]
 
       - name: Build the app
         working-directory: src
@@ -207,12 +193,82 @@ jobs:
         run: |
           set -euo pipefail
           name="${TAG:-dry-run-${COMMIT:0:7}}$([ "$SIGN" = true ] || echo -unsigned)"
+          gh release view "$name" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$name" --repo "$GITHUB_REPOSITORY" --title "$name" --notes "Eternego $TAG for macOS, commit $COMMIT" \
+            || gh release view "$name" --repo "$GITHUB_REPOSITORY" >/dev/null
           shasum -a 256 Eternego.dmg | awk '{print $1}' > Eternego.dmg.sha256
-          gh release create "$name" --repo "$GITHUB_REPOSITORY" --title "$name" --notes "Eternego $TAG for macOS, commit $COMMIT" \
-            Eternego.dmg Eternego.dmg.sha256 "$GITHUB_WORKSPACE/mac-test.md"
+          gh release upload "$name" --repo "$GITHUB_REPOSITORY" --clobber Eternego.dmg Eternego.dmg.sha256
 
       - name: Delete the keychain
         if: ${{ always() && inputs.sign }}
         run: |
           [ -n "${KEYCHAIN:-}" ] && security delete-keychain "$KEYCHAIN" || true
           rm -f "$RUNNER_TEMP/devid.p12" "$RUNNER_TEMP/notary.p8"
+
+  test:
+    runs-on: macos-15
+    timeout-minutes: 300
+    env:
+      TAG: ${{ inputs.tag }}
+      COMMIT: ${{ inputs.commit }}
+      SIGN: ${{ inputs.sign }}
+      PYTHON_VERSION: "3.15.3"
+      PYTHON_PKG_SHA256: "b3a4851cd0153c630116a22fd61ecf1821778960b518ac1a3c88e3e309c03b39"
+      CREATE_DMG_VERSION: "1.3.0"
+      CREATE_DMG_SHA256: "c50d2bc97c3d6292642bac55f530d247eaf4bf65ee605f26b4caf339383e381c"
+      ETERNGIT_SHA256: "4da6dc67737cfe3076786952d8c65695ef05969742fad562a31a7f99c9d27c4f"
+    steps:
+      - name: Fetch the tagged source from the forge
+        run: |
+          set -euo pipefail
+          case "$TAG" in v[0-9]*) ;; "") [ "$SIGN" = false ] || { echo "a signed build needs its tag"; exit 1; } ;; *) echo "tag must look like v1.2.3"; exit 1 ;; esac
+          case "$COMMIT" in *[!0-9a-f]*|"") echo "commit must be a full hex hash"; exit 1 ;; esac
+          [ "${#COMMIT}" = 40 ] || { echo "commit must be the full 40-character hash"; exit 1; }
+          curl -fsSL https://git.eternego.ai/repos/eternego-ai/eterngit/master/bin/eterngit -o "$RUNNER_TEMP/eterngit"
+          echo "$ETERNGIT_SHA256  $RUNNER_TEMP/eterngit" | shasum -a 256 -c -
+          chmod +x "$RUNNER_TEMP/eterngit"
+          "$RUNNER_TEMP/eterngit" clone git.eternego.ai eternego-ai/eternego src
+          "$RUNNER_TEMP/eterngit" clone git.eternego.ai eternego-ai/test-runner runner
+          git -C src -c advice.detachedHead=false checkout --quiet "$COMMIT"
+          if [ -n "$TAG" ]; then
+            [ "$(git -C src rev-parse "$TAG^{commit}")" = "$COMMIT" ] || { echo "the tag does not resolve to $COMMIT"; exit 1; }
+            echo "SETUPTOOLS_SCM_PRETEND_VERSION=${TAG#v}" >> "$GITHUB_ENV"     # the app reports exactly the tag's version
+          fi
+
+      - name: Install python.org Python (never Homebrew's, or the app only runs on this macOS)
+        run: |
+          set -euo pipefail
+          pkg="$RUNNER_TEMP/python-$PYTHON_VERSION-macos11.pkg"
+          curl -fsSL "https://www.python.org/ftp/python/$PYTHON_VERSION/python-$PYTHON_VERSION-macos11.pkg" -o "$pkg"
+          echo "$PYTHON_PKG_SHA256  $pkg" | shasum -a 256 -c -
+          sudo installer -pkg "$pkg" -target / >/dev/null
+          echo "PY=/Library/Frameworks/Python.framework/Versions/${PYTHON_VERSION%.*}/bin/python${PYTHON_VERSION%.*}" >> "$GITHUB_ENV"
+
+      - name: Run the test suite (the macOS release gate)
+        working-directory: src
+        run: |
+          set -uo pipefail
+          "$PY" -m venv "$RUNNER_TEMP/test-venv"
+          "$RUNNER_TEMP/test-venv/bin/pip" install --quiet -c constraints.txt pip
+          "$RUNNER_TEMP/test-venv/bin/pip" install --quiet -c constraints.txt --build-constraint constraints.txt -e . -e ../runner
+          # Streamed, so a test that hangs shows its name in the live log; a watchdog ends the run after 280 minutes.
+          ( sleep 16800; pkill -f test-runner ) & watchdog=$!
+          "$RUNNER_TEMP/test-venv/bin/test-runner" 2>&1 | tee "$RUNNER_TEMP/test.log"; rc=${PIPESTATUS[0]}
+          kill "$watchdog" 2>/dev/null || true
+          status=$([ "$rc" = 0 ] && echo pass || echo fail)
+          { printf '# mac test — %s\n\n- commit: `%s`\n- runner: macos-15 (GitHub) / Python %s\n\n```\n' "$status" "$COMMIT" "$PYTHON_VERSION"
+            tail -n 40 "$RUNNER_TEMP/test.log"; printf '\n```\n'; } > "$GITHUB_WORKSPACE/mac-test.md"
+          tail -n 5 "$RUNNER_TEMP/test.log"
+          [ "$rc" = 0 ]
+
+      - name: Attach the test result to the same release
+        if: ${{ always() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          name="${TAG:-dry-run-${COMMIT:0:7}}$([ "$SIGN" = true ] || echo -unsigned)"
+          gh release view "$name" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$name" --repo "$GITHUB_REPOSITORY" --title "$name" --notes "Eternego $TAG for macOS, commit $COMMIT" \
+            || gh release view "$name" --repo "$GITHUB_REPOSITORY" >/dev/null
+          gh release upload "$name" --repo "$GITHUB_REPOSITORY" --clobber "$GITHUB_WORKSPACE/mac-test.md"
