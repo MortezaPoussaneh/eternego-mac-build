@@ -89,7 +89,10 @@ jobs:
           "$PY" -m venv "$RUNNER_TEMP/test-venv"
           "$RUNNER_TEMP/test-venv/bin/pip" install --quiet -c constraints.txt pip
           "$RUNNER_TEMP/test-venv/bin/pip" install --quiet -c constraints.txt --build-constraint constraints.txt -e . -e ../runner
-          "$RUNNER_TEMP/test-venv/bin/test-runner" > "$RUNNER_TEMP/test.log" 2>&1; rc=$?
+          # Streamed, so a test that hangs shows its name in the live log; a watchdog ends the run after 40 minutes.
+          ( sleep 2400; pkill -f test-runner ) & watchdog=$!
+          "$RUNNER_TEMP/test-venv/bin/test-runner" 2>&1 | tee "$RUNNER_TEMP/test.log"; rc=${PIPESTATUS[0]}
+          kill "$watchdog" 2>/dev/null || true
           status=$([ $rc = 0 ] && echo pass || echo fail)
           { printf '# mac test — %s\n\n- commit: `%s`\n- runner: macos-15 (GitHub) / Python %s\n\n```\n' "$status" "$COMMIT" "$PYTHON_VERSION"
             tail -n 40 "$RUNNER_TEMP/test.log"; printf '\n```\n'; } > "$GITHUB_WORKSPACE/mac-test.md"
