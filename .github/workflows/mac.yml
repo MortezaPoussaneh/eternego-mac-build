@@ -177,14 +177,22 @@ jobs:
           cp -R "$mount/Eternego.app" "$HOME/Applications/"
           hdiutil detach "$mount" >/dev/null
           if [ "$SIGN" = true ]; then spctl -a -t exec -vv "$HOME/Applications/Eternego.app"; fi
+          # Opened as a double-click opens it: through Launch Services, with no terminal, so it
+          # runs the way a person's copy runs, menu-bar icon and all.
           home="$(mktemp -d)"
-          ETERNEGO_HOME="$home" "$HOME/Applications/Eternego.app/Contents/MacOS/eternego" daemon > "$RUNNER_TEMP/daemon.log" 2>&1 &
-          daemon=$!
+          open --env ETERNEGO_HOME="$home" "$HOME/Applications/Eternego.app"
           for i in $(seq 1 90); do
-            if curl -fs -o /dev/null http://127.0.0.1:5370/ui/; then echo "the dashboard answered after ${i}x2 s"; kill "$daemon"; exit 0; fi
+            if curl -fs -o /dev/null http://127.0.0.1:5370/ui/; then
+              echo "the dashboard answered after ${i}x2 s"
+              pkill -f "Eternego.app/Contents/MacOS/eternego" || true
+              exit 0
+            fi
             sleep 2
           done
-          tail -40 "$RUNNER_TEMP/daemon.log"; kill "$daemon" || true; exit 1
+          tail -40 /tmp/eternego-boot.log 2>/dev/null || true
+          tail -40 "$HOME/.eternego/logs/"eternego-*.log 2>/dev/null || true
+          pkill -f "Eternego.app/Contents/MacOS/eternego" || true
+          exit 1
 
       - name: Attach the results to a release of this repo
         working-directory: src
