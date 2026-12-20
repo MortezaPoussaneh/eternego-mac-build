@@ -16,7 +16,7 @@
 # The run is named for them, `mac <tag or dry-run> <commit> <signed or unsigned>`, which is how
 # ci/build-mac.sh finds it again.
 #
-# Secrets, set by the maintainer with `ci/build-mac.sh secrets` (never by an agent):
+# Secrets, set with `ci/build-mac.sh secrets`, which asks for the .p12 password:
 #   DEVID_P12_BASE64     base64 of the Developer ID Application .p12 (certificate + private key)
 #   DEVID_P12_PASSWORD   the .p12's password
 #   NOTARY_KEY_BASE64    base64 of the App Store Connect API key (AuthKey_XXXX.p8)
@@ -266,7 +266,8 @@ jobs:
           "$RUNNER_TEMP/test-venv/bin/pip" install --quiet -c constraints.txt --build-constraint constraints.txt -e . -e ../runner
           # Streamed, so a test that hangs shows its name in the live log; a watchdog ends the run after 280 minutes.
           ( sleep 16800; pkill -f test-runner ) & watchdog=$!
-          "$RUNNER_TEMP/test-venv/bin/test-runner" 2>&1 | tee "$RUNNER_TEMP/test.log"; rc=${PIPESTATUS[0]}
+          # GitHub runs this shell with -e, so a failing suite must not end the step before its report is written.
+          rc=0; "$RUNNER_TEMP/test-venv/bin/test-runner" 2>&1 | tee "$RUNNER_TEMP/test.log" || rc=$?
           kill "$watchdog" 2>/dev/null || true
           status=$([ "$rc" = 0 ] && echo pass || echo fail)
           { printf '# mac test — %s\n\n- commit: `%s`\n- runner: macos-15 (GitHub) / Python %s\n\n```\n' "$status" "$COMMIT" "$PYTHON_VERSION"
