@@ -1,28 +1,33 @@
 # Build, sign, notarize and smoke-test the macOS dmg on a GitHub-hosted Mac.
 #
-# We have no Mac of our own, so a release borrows one: this file goes, as .github/workflows/mac.yml,
-# into a throwaway public repo on GitHub that holds nothing else. The run fetches the tagged source
+# We have no Mac of our own, so a release borrows one: a throwaway public repo on GitHub that holds
+# nothing but this file, as .github/workflows/mac.yml, and a README. This copy in eternego is the
+# only source: ci/build-mac.sh creates the repo when it is missing, pushes this file there whenever
+# the repo's copy differs, starts the run and fetches its results. The run fetches the tagged source
 # from our forge, runs the test suite, builds and signs the app with Apple's own tools, notarizes
 # and staples the dmg, installs it the way a person would and checks that the dashboard answers,
-# then attaches Eternego.dmg and its .sha256, and from a parallel job mac-test.md, to a release of the throwaway repo. From
-# there they are downloaded, checked, and published on the forge (ci/release.md). Then the repo is
-# deleted, and its secrets with it.
+# then attaches Eternego.dmg and its .sha256, and from a parallel job mac-test.md, to a release of
+# the throwaway repo. From there ci/build-mac.sh downloads and checks them, and they are published
+# on the forge (ci/release.md). Then the repo is deleted, and its secrets with it.
 #
 # Inputs: `tag` (e.g. v1.0.0), `commit` (the full hash it must resolve to; the forge's clone socket is
 # plain TCP, so the hash is what proves the source) and `sign` (false = a dry run: the same build,
 # test and smoke, unsigned, no secret read; the tag may then be empty, for any commit on the forge).
+# The run is named for them, `mac <tag or dry-run> <commit> <signed or unsigned>`, which is how
+# ci/build-mac.sh finds it again.
 #
-# Secrets, set by the maintainer with `gh secret set` (never by an agent):
+# Secrets, set by the maintainer with `ci/build-mac.sh secrets` (never by an agent):
 #   DEVID_P12_BASE64     base64 of the Developer ID Application .p12 (certificate + private key)
 #   DEVID_P12_PASSWORD   the .p12's password
 #   NOTARY_KEY_BASE64    base64 of the App Store Connect API key (AuthKey_XXXX.p8)
 #   NOTARY_KEY_ID        its Key ID
-#   NOTARY_ISSUER_ID     its Issuer ID
+#   NOTARY_ISSUER_ID     its Issuer ID, a UUID
 #
 # No action from the marketplace runs here, not even GitHub's own: every step is a shell script, and
 # the results leave through the gh CLI the runner already has. The keys live only in the steps that
 # sign and notarize, in a keychain made for this run and deleted at its end.
 name: mac
+run-name: "mac ${{ inputs.tag || 'dry-run' }} ${{ inputs.commit }} ${{ inputs.sign && 'signed' || 'unsigned' }}"
 
 on:
   workflow_dispatch:
