@@ -199,6 +199,20 @@ jobs:
           pkill -f "Eternego.app/Contents/MacOS/eternego" || true
           exit 1
 
+      - name: Check that she starts at login, comes back after a crash and stays off after Quit
+        working-directory: src
+        run: |
+          set -uo pipefail
+          rc=0
+          for way in "app $HOME/Applications/Eternego.app" script; do
+            echo "## $way"
+            ci/install-tests/mac-service.sh $way || rc=1
+          done
+          if [ "$rc" != 0 ]; then
+            tail -40 /tmp/eternego-boot.log /tmp/eternego-mac-service-*.log "$HOME/Library/Logs/eternego.log" "$HOME/.eternego/logs/"eternego-*.log 2>/dev/null || true
+          fi
+          exit "$rc"
+
       - name: Attach the results to a release of this repo
         working-directory: src
         env:
