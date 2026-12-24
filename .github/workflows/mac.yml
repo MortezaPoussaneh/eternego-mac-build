@@ -232,9 +232,13 @@ jobs:
           [ -n "${KEYCHAIN:-}" ] && security delete-keychain "$KEYCHAIN" || true
           rm -f "$RUNNER_TEMP/devid.p12" "$RUNNER_TEMP/notary.p8"
 
-  test:
+  suite:
     runs-on: macos-15
     timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3]
     env:
       TAG: ${{ inputs.tag }}
       COMMIT: ${{ inputs.commit }}
@@ -271,32 +275,81 @@ jobs:
           sudo installer -pkg "$pkg" -target / >/dev/null
           echo "PY=/Library/Frameworks/Python.framework/Versions/${PYTHON_VERSION%.*}/bin/python${PYTHON_VERSION%.*}" >> "$GITHUB_ENV"
 
-      - name: Run the test suite (the macOS release gate)
+      - name: Run this part of the test suite
         working-directory: src
         run: |
           set -uo pipefail
           "$PY" -m venv "$RUNNER_TEMP/test-venv"
           "$RUNNER_TEMP/test-venv/bin/pip" install --quiet -c constraints.txt pip
           "$RUNNER_TEMP/test-venv/bin/pip" install --quiet -c constraints.txt --build-constraint constraints.txt -e . -e ../runner
+          # The files are dealt out by how many processes their tests start, which is what takes the time here; the other parts' files are taken away.
+          "$PY" - "${{ matrix.part }}" "$RUNNER_TEMP/files.txt" <<'PY'
+          import pathlib, sys
+          part, kept = int(sys.argv[1]), pathlib.Path(sys.argv[2])
+          files = {file: file.read_text(encoding="utf-8").count("on_separate_process(") * 10 + 1 for file in sorted(pathlib.Path("tests").rglob("*_test.py"))}
+          parts = [[], [], [], []]
+          for file in sorted(files, key=lambda file: (-files[file], file.as_posix())):
+              min(parts, key=lambda dealt: sum(files[one] for one in dealt)).append(file)
+          kept.write_text("".join(f"{file.as_posix()}\n" for file in sorted(parts[part])))
+          for file in files:
+              if file not in parts[part]:
+                  file.unlink()
+          print(f"part {part}: {len(parts[part])} of {len(files)} files")
+          PY
           # Streamed, so a test that hangs shows its name in the live log; a watchdog ends the run after 280 minutes.
           ( sleep 16800; pkill -f test-runner ) & watchdog=$!
           # GitHub runs this shell with -e, so a failing suite must not end the step before its report is written.
           rc=0; "$RUNNER_TEMP/test-venv/bin/test-runner" 2>&1 | tee "$RUNNER_TEMP/test.log" || rc=$?
           kill "$watchdog" 2>/dev/null || true
-          status=$([ "$rc" = 0 ] && echo pass || echo fail)
-          { printf '# mac test — %s\n\n- commit: `%s`\n- runner: macos-15 (GitHub) / Python %s\n\n```\n' "$status" "$COMMIT" "$PYTHON_VERSION"
-            tail -n 40 "$RUNNER_TEMP/test.log"; printf '\n```\n'; } > "$GITHUB_WORKSPACE/mac-test.md"
-          tail -n 5 "$RUNNER_TEMP/test.log"
+          mkdir "$RUNNER_TEMP/part"; cp "$RUNNER_TEMP/files.txt" "$RUNNER_TEMP/part/files-${{ matrix.part }}.txt"
+          cp "$RUNNER_TEMP/test.log" "$RUNNER_TEMP/part/log-${{ matrix.part }}.txt"; echo "$rc" > "$RUNNER_TEMP/part/rc-${{ matrix.part }}.txt"
           [ "$rc" = 0 ]
 
-      - name: Attach the test result to the same release
+      - name: Hand this part's result to the test job
         if: ${{ always() }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          name="parts-$GITHUB_RUN_ID"
+          gh release view "$name" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$name" --repo "$GITHUB_REPOSITORY" --title "$name" --notes "The suite's parts of run $GITHUB_RUN_ID" \
+            || { sleep 5; gh release view "$name" --repo "$GITHUB_REPOSITORY" >/dev/null; }
+          gh release upload "$name" --repo "$GITHUB_REPOSITORY" --clobber "$RUNNER_TEMP"/part/*
+
+  test:
+    needs: suite
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TAG: ${{ inputs.tag }}
+      COMMIT: ${{ inputs.commit }}
+      SIGN: ${{ inputs.sign }}
+      PYTHON_VERSION: "3.15.3"
+      ETERNGIT_SHA256: "4da6dc67737cfe3076786952d8c65695ef05969742fad562a31a7f99c9d27c4f"
+    steps:
+      - name: Add the parts up (the macOS release gate)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl -fsSL https://git.eternego.ai/repos/eternego-ai/eterngit/master/bin/eterngit -o eterngit
+          echo "$ETERNGIT_SHA256  eterngit" | sha256sum -c -
+          chmod +x eterngit; ./eterngit clone git.eternego.ai eternego-ai/eternego src
+          git -C src -c advice.detachedHead=false checkout --quiet "$COMMIT"
+          mkdir parts; gh release download "parts-$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --dir parts || true
+          ( cd src && find tests -name '*_test.py' | sort ) > all.txt
+          cat parts/files-*.txt 2>/dev/null | sort > ran.txt || true
+          status=pass
+          cmp -s all.txt ran.txt || { status=fail; echo "the parts do not hold every test file exactly once:"; diff all.txt ran.txt || true; }
+          for part in 0 1 2 3; do [ "$(cat "parts/rc-$part.txt" 2>/dev/null)" = 0 ] || { status=fail; echo "part $part did not pass"; }; done
+          counted="$(cat parts/log-*.txt 2>/dev/null | grep -E '^[0-9]+ tests: ' | awk '{t+=$1; p+=$3; f+=$5; e+=$7} END {print t+0" tests: "p+0" passed, "f+0" failed, "e+0" errors"}')"
+          { printf '# mac test — %s\n\n- commit: `%s`\n- runner: macos-15 (GitHub), in 4 parts / Python %s\n- files: %s of %s\n\n```\n' "$status" "$COMMIT" "$PYTHON_VERSION" "$(wc -l < ran.txt | tr -d ' ')" "$(wc -l < all.txt | tr -d ' ')"
+            grep -hE '^(FAIL|ERROR) ' parts/log-*.txt || true; printf '%s\n```\n' "$counted"; } | tee mac-test.md
           name="${TAG:-dry-run-${COMMIT:0:7}}$([ "$SIGN" = true ] || echo -unsigned)"
           gh release view "$name" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
             || gh release create "$name" --repo "$GITHUB_REPOSITORY" --title "$name" --notes "Eternego $TAG for macOS, commit $COMMIT" \
             || gh release view "$name" --repo "$GITHUB_REPOSITORY" >/dev/null
-          gh release upload "$name" --repo "$GITHUB_REPOSITORY" --clobber "$GITHUB_WORKSPACE/mac-test.md"
+          gh release upload "$name" --repo "$GITHUB_REPOSITORY" --clobber mac-test.md
+          [ "$status" = pass ]
