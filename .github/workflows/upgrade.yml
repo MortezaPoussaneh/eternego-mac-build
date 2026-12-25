@@ -1,0 +1,38 @@
+# Updating the Mac app and the install script from one published release to another.
+name: upgrade
+run-name: "upgrade ${{ inputs.from }} to ${{ inputs.to }}"
+on:
+  workflow_dispatch:
+    inputs:
+      from: {required: true}
+      to: {required: true}
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      FROM: ${{ inputs.from }}
+      TO: ${{ inputs.to }}
+      PYTHON_VERSION: "3.15.3"
+      PYTHON_PKG_SHA256: "b3a4851cd0153c630116a22fd61ecf1821778960b518ac1a3c88e3e309c03b39"
+    steps:
+      - name: Install python.org Python (never Homebrew's, or the app only runs on this macOS)
+        run: |
+          set -euo pipefail
+          pkg="$RUNNER_TEMP/python-$PYTHON_VERSION-macos11.pkg"
+          curl -fsSL "https://www.python.org/ftp/python/$PYTHON_VERSION/python-$PYTHON_VERSION-macos11.pkg" -o "$pkg"
+          echo "$PYTHON_PKG_SHA256  $pkg" | shasum -a 256 -c -
+          sudo installer -pkg "$pkg" -target / >/dev/null
+          echo "PY=/Library/Frameworks/Python.framework/Versions/${PYTHON_VERSION%.*}/bin/python${PYTHON_VERSION%.*}" >> "$GITHUB_ENV"
+
+      - name: Update from the one release to the other
+        run: |
+          set -uo pipefail
+          git clone --quiet "https://github.com/$GITHUB_REPOSITORY" repo && cd repo || exit 1
+          curl -fsSL "https://git.eternego.ai/releases/eternego-ai/eternego/$TO/Eternego.dmg" -o Eternego.dmg || exit 1
+          [ "$(shasum -a 256 Eternego.dmg | cut -c1-64)" = "$(curl -fsSL "https://git.eternego.ai/releases/eternego-ai/eternego/$TO/Eternego.dmg.sha256" | cut -c1-64)" ] || exit 1
+          rc=0; bash trial/mac-upgrade.sh "$FROM" "$TO" "$PWD/Eternego.dmg" || rc=$?
+          if [ "$rc" != 0 ]; then tail -40 /tmp/eternego-boot.log /tmp/eternego-mac-upgrade-*.log "$HOME/Library/Logs/eternego.log" "$HOME"/.eternego*/logs/eternego-*.log 2>/dev/null || true; fi
+          exit "$rc"
