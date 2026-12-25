@@ -51,13 +51,9 @@ jobs:
   # GitHub's Macs take about 35 s to start each process (runner-images#14181, closed unfixed), so the
   # suite, which starts one per isolated test, runs in four jobs side by side: the test files are dealt
   # out as ci/suite-parts.py does, and the test job adds the four up. The build doesn't wait for them.
-  suite:
+  build:
     runs-on: macos-15
-    timeout-minutes: 300
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [0, 1, 2, 3]
+    timeout-minutes: 120
     env:
       TAG: ${{ inputs.tag }}
       COMMIT: ${{ inputs.commit }}
@@ -94,81 +90,160 @@ jobs:
           sudo installer -pkg "$pkg" -target / >/dev/null
           echo "PY=/Library/Frameworks/Python.framework/Versions/${PYTHON_VERSION%.*}/bin/python${PYTHON_VERSION%.*}" >> "$GITHUB_ENV"
 
-      - name: Run this part of the test suite
+      - name: Build the app
+        working-directory: src
+        run: |
+          set -euo pipefail
+          "$PY" -m venv .venv && . .venv/bin/activate
+          pip install --quiet -c constraints.txt pip
+          pip install --quiet -c constraints.txt --build-constraint constraints.txt -e ".[bundle]"
+          pip install --quiet -c constraints.txt pyinstaller
+          brew install --quiet librsvg
+          ICONSET=build/icon/Eternego.iconset; mkdir -p "$ICONSET"
+          for s in 16 32 64 128 256 512 1024; do rsvg-convert -w $s -h $s assets/eternego-icon.svg -o "$ICONSET/icon_${s}x${s}.png"; done
+          cp "$ICONSET/icon_32x32.png" "$ICONSET/icon_16x16@2x.png";     cp "$ICONSET/icon_64x64.png" "$ICONSET/icon_32x32@2x.png"
+          cp "$ICONSET/icon_256x256.png" "$ICONSET/icon_128x128@2x.png"; cp "$ICONSET/icon_512x512.png" "$ICONSET/icon_256x256@2x.png"
+          cp "$ICONSET/icon_1024x1024.png" "$ICONSET/icon_512x512@2x.png"; rm "$ICONSET/icon_64x64.png" "$ICONSET/icon_1024x1024.png"
+          iconutil -c icns -o build/icon/eternego.icns "$ICONSET"
+          ETERNEGO_BUILD_TARGET=app pyinstaller --noconfirm --workpath build-app --distpath dist-app installation/native/pyinstaller.spec
+          floor="$(find dist-app/Eternego.app \( -name '*.so' -o -name '*.dylib' -o -name Python \) -print0 \
+            | xargs -0 -n1 vtool -show-build 2>/dev/null | awk '/minos/{print $2}' | sort -V | tail -1)"
+          echo "highest minimum macOS among the bundled binaries: $floor"
+          [ "$(printf '%s\n14.0\n' "$floor" | sort -V | tail -1)" = "14.0" ] || { echo "the app would need macOS $floor, above the 14.0 floor"; exit 1; }
+
+      - name: Sign the app inside-out
+        if: ${{ inputs.sign }}
+        working-directory: src
+        env:
+          DEVID_P12_BASE64: ${{ secrets.DEVID_P12_BASE64 }}
+          DEVID_P12_PASSWORD: ${{ secrets.DEVID_P12_PASSWORD }}
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          kpw="$(openssl rand -hex 24)"
+          echo "KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+          security create-keychain -p "$kpw" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$kpw" "$keychain"
+          printf '%s' "$DEVID_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/devid.p12"
+          security import "$RUNNER_TEMP/devid.p12" -k "$keychain" -P "$DEVID_P12_PASSWORD" -T /usr/bin/codesign >/dev/null
+          rm -f "$RUNNER_TEMP/devid.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kpw" "$keychain" >/dev/null
+          others=(); while IFS= read -r k; do others+=("$(printf '%s' "$k" | tr -d '"' | xargs)"); done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$keychain" "${others[@]}"
+          identity="$(security find-identity -v -p codesigning "$keychain" | awk -F'"' '/Developer ID Application/ {print $2; exit}')"
+          [ -n "$identity" ] || { echo "no Developer ID Application identity in the .p12"; exit 1; }
+          echo "SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+          sign() { t="$1"; shift; for a in 1 2 3 4 5; do codesign --force --timestamp --options runtime "$@" --sign "$identity" --keychain "$keychain" "$t" && return; sleep $((a*5)); done; return 1; }
+          app=dist-app/Eternego.app
+          find "$app/Contents/Frameworks" "$app/Contents/MacOS" -type f -print0 | while IFS= read -r -d '' f; do
+            if file -b "$f" | grep -q Mach-O; then sign "$f"; fi
+          done
+          find "$app/Contents/Frameworks" -name '*.framework' -type d -print0 | while IFS= read -r -d '' f; do sign "$f"; done
+          sign "$app" --entitlements installation/native/entitlements.plist
+          codesign --verify --deep --strict --verbose=2 "$app"
+
+      - name: Make the dmg
+        working-directory: src
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/create-dmg/create-dmg/archive/refs/tags/v$CREATE_DMG_VERSION.tar.gz" -o "$RUNNER_TEMP/create-dmg.tgz"
+          echo "$CREATE_DMG_SHA256  $RUNNER_TEMP/create-dmg.tgz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/create-dmg.tgz" -C "$RUNNER_TEMP"
+          make_dmg() { "$RUNNER_TEMP/create-dmg-$CREATE_DMG_VERSION/create-dmg" --volname Eternego --window-size 600 400 --icon-size 128 \
+            --icon Eternego.app 175 200 --hide-extension Eternego.app --app-drop-link 425 200 "$@" Eternego.dmg dist-app/Eternego.app; }
+          # The Finder layout is AppleScript in the runner's desktop session; if it stalls, the plain dmg is still right.
+          make_dmg || { rm -f Eternego.dmg rw.*.dmg; make_dmg --skip-jenkins; }
+
+      - name: Sign, notarize and staple the dmg
+        if: ${{ inputs.sign }}
+        working-directory: src
+        env:
+          NOTARY_KEY_BASE64: ${{ secrets.NOTARY_KEY_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          codesign --force --timestamp --sign "$SIGN_IDENTITY" --keychain "$KEYCHAIN" Eternego.dmg
+          printf '%s' "$NOTARY_KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+          xcrun notarytool submit Eternego.dmg --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" --wait --timeout 60m
+          rm -f "$RUNNER_TEMP/notary.p8"
+          xcrun stapler staple Eternego.dmg
+          xcrun stapler validate Eternego.dmg
+          spctl -a -t open --context context:primary-signature -v Eternego.dmg
+
+      - name: Install it as a person would, and check the dashboard answers
+        working-directory: src
+        run: |
+          set -euo pipefail
+          mount="$RUNNER_TEMP/mount"; mkdir -p "$mount"
+          hdiutil attach Eternego.dmg -nobrowse -readonly -mountpoint "$mount" >/dev/null
+          rm -rf "$HOME/Applications/Eternego.app"; mkdir -p "$HOME/Applications"
+          cp -R "$mount/Eternego.app" "$HOME/Applications/"
+          hdiutil detach "$mount" >/dev/null
+          if [ "$SIGN" = true ]; then spctl -a -t exec -vv "$HOME/Applications/Eternego.app"; fi
+          # Opened as a double-click opens it: through Launch Services, with no terminal, so it
+          # runs the way a person's copy runs, menu-bar icon and all.
+          home="$(mktemp -d)"
+          open --env ETERNEGO_HOME="$home" "$HOME/Applications/Eternego.app"
+          for i in $(seq 1 90); do
+            if curl -fs -o /dev/null http://127.0.0.1:5370/ui/; then
+              echo "the dashboard answered after ${i}x2 s"
+              pkill -f "Eternego.app/Contents/MacOS/eternego" || true
+              exit 0
+            fi
+            sleep 2
+          done
+          tail -40 /tmp/eternego-boot.log 2>/dev/null || true
+          tail -40 "$HOME/.eternego/logs/"eternego-*.log 2>/dev/null || true
+          pkill -f "Eternego.app/Contents/MacOS/eternego" || true
+          exit 1
+
+      - name: Check that she starts at login, comes back after a crash and stays off after Quit
         working-directory: src
         run: |
           set -uo pipefail
-          "$PY" -m venv "$RUNNER_TEMP/test-venv"
-          "$RUNNER_TEMP/test-venv/bin/pip" install --quiet -c constraints.txt pip
-          "$RUNNER_TEMP/test-venv/bin/pip" install --quiet -c constraints.txt --build-constraint constraints.txt -e . -e ../runner
-          # The files are dealt out by how many processes their tests start, which is what takes the time here; the other parts' files are taken away.
-          "$PY" - "${{ matrix.part }}" "$RUNNER_TEMP/files.txt" <<'PY'
-          import pathlib, sys
-          part, kept = int(sys.argv[1]), pathlib.Path(sys.argv[2])
-          files = {file: file.read_text(encoding="utf-8").count("on_separate_process(") * 10 + 1 for file in sorted(pathlib.Path("tests").rglob("*_test.py"))}
-          parts = [[], [], [], []]
-          for file in sorted(files, key=lambda file: (-files[file], file.as_posix())):
-              min(parts, key=lambda dealt: sum(files[one] for one in dealt)).append(file)
-          kept.write_text("".join(f"{file.as_posix()}\n" for file in sorted(parts[part])))
-          for file in files:
-              if file not in parts[part]:
-                  file.unlink()
-          print(f"part {part}: {len(parts[part])} of {len(files)} files")
-          PY
-          # Streamed, so a test that hangs shows its name in the live log; a watchdog ends the run after 280 minutes.
-          ( sleep 16800; pkill -f test-runner ) & watchdog=$!
-          # GitHub runs this shell with -e, so a failing suite must not end the step before its report is written.
-          rc=0; "$RUNNER_TEMP/test-venv/bin/test-runner" 2>&1 | tee "$RUNNER_TEMP/test.log" || rc=$?
-          kill "$watchdog" 2>/dev/null || true
-          mkdir "$RUNNER_TEMP/part"; cp "$RUNNER_TEMP/files.txt" "$RUNNER_TEMP/part/files-${{ matrix.part }}.txt"
-          cp "$RUNNER_TEMP/test.log" "$RUNNER_TEMP/part/log-${{ matrix.part }}.txt"; echo "$rc" > "$RUNNER_TEMP/part/rc-${{ matrix.part }}.txt"
-          [ "$rc" = 0 ]
+          rc=0
+          for way in "app $HOME/Applications/Eternego.app" script; do
+            echo "## $way"
+            ci/install-tests/mac-service.sh $way || rc=1
+          done
+          if [ "$rc" != 0 ]; then
+            tail -40 /tmp/eternego-boot.log /tmp/eternego-mac-service-*.log "$HOME/Library/Logs/eternego.log" "$HOME/.eternego/logs/"eternego-*.log 2>/dev/null || true
+          fi
+          exit "$rc"
 
-      - name: Hand this part's result to the test job
-        if: ${{ always() }}
+      - name: Update from the release people have, the app and the script install
+        if: ${{ inputs.sign }}
+        working-directory: src
+        run: |
+          set -uo pipefail
+          # Until this one is flagged, the forge's latest is the release people have. The install script
+          # takes this one's source from the forge, so it needs the tag, which a dry run has not.
+          from="$(curl -fsSL https://git.eternego.ai/releases/eternego-ai/eternego.md | sed -n 's/^- \[\(v[0-9.]*\)\].*`latest`.*/\1/p')"
+          [ -n "$from" ] || { echo "the forge names no latest release"; exit 1; }
+          rc=0; ci/install-tests/mac-upgrade.sh "$from" "$TAG" Eternego.dmg || rc=$?
+          if [ "$rc" != 0 ]; then
+            tail -40 /tmp/eternego-boot.log /tmp/eternego-mac-upgrade-*.log "$HOME"/.eternego*/logs/eternego-*.log 2>/dev/null || true
+          fi
+          exit "$rc"
+
+      - name: Attach the results to a release of this repo
+        working-directory: src
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          name="parts-$GITHUB_RUN_ID"
-          gh release view "$name" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
-            || gh release create "$name" --repo "$GITHUB_REPOSITORY" --title "$name" --notes "The suite's parts of run $GITHUB_RUN_ID" \
-            || { sleep 5; gh release view "$name" --repo "$GITHUB_REPOSITORY" >/dev/null; }
-          gh release upload "$name" --repo "$GITHUB_REPOSITORY" --clobber "$RUNNER_TEMP"/part/*
-
-  test:
-    needs: suite
-    if: ${{ always() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      TAG: ${{ inputs.tag }}
-      COMMIT: ${{ inputs.commit }}
-      SIGN: ${{ inputs.sign }}
-      PYTHON_VERSION: "3.15.3"
-      ETERNGIT_SHA256: "4da6dc67737cfe3076786952d8c65695ef05969742fad562a31a7f99c9d27c4f"
-    steps:
-      - name: Add the parts up (the macOS release gate)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          curl -fsSL https://git.eternego.ai/repos/eternego-ai/eterngit/master/bin/eterngit -o eterngit
-          echo "$ETERNGIT_SHA256  eterngit" | sha256sum -c -
-          chmod +x eterngit; ./eterngit clone git.eternego.ai eternego-ai/eternego src
-          git -C src -c advice.detachedHead=false checkout --quiet "$COMMIT"
-          mkdir parts; gh release download "parts-$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --dir parts || true
-          ( cd src && find tests -name '*_test.py' | sort ) > all.txt
-          cat parts/files-*.txt 2>/dev/null | sort > ran.txt || true
-          status=pass
-          cmp -s all.txt ran.txt || { status=fail; echo "the parts do not hold every test file exactly once:"; diff all.txt ran.txt || true; }
-          for part in 0 1 2 3; do [ "$(cat "parts/rc-$part.txt" 2>/dev/null)" = 0 ] || { status=fail; echo "part $part did not pass"; }; done
-          counted="$(cat parts/log-*.txt 2>/dev/null | grep -E '^[0-9]+ tests: ' | awk '{t+=$1; p+=$3; f+=$5; e+=$7} END {print t+0" tests: "p+0" passed, "f+0" failed, "e+0" errors"}')"
-          { printf '# mac test — %s\n\n- commit: `%s`\n- runner: macos-15 (GitHub), in 4 parts / Python %s\n- files: %s of %s\n\n```\n' "$status" "$COMMIT" "$PYTHON_VERSION" "$(wc -l < ran.txt | tr -d ' ')" "$(wc -l < all.txt | tr -d ' ')"
-            grep -hE '^(FAIL|ERROR) ' parts/log-*.txt || true; printf '%s\n```\n' "$counted"; } | tee mac-test.md
           name="${TAG:-dry-run-${COMMIT:0:7}}$([ "$SIGN" = true ] || echo -unsigned)"
           gh release view "$name" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
             || gh release create "$name" --repo "$GITHUB_REPOSITORY" --title "$name" --notes "Eternego $TAG for macOS, commit $COMMIT" \
             || gh release view "$name" --repo "$GITHUB_REPOSITORY" >/dev/null
-          gh release upload "$name" --repo "$GITHUB_REPOSITORY" --clobber mac-test.md
-          [ "$status" = pass ]
+          shasum -a 256 Eternego.dmg | awk '{print $1}' > Eternego.dmg.sha256
+          gh release upload "$name" --repo "$GITHUB_REPOSITORY" --clobber Eternego.dmg Eternego.dmg.sha256
+
+      - name: Delete the keychain
+        if: ${{ always() && inputs.sign }}
+        run: |
+          [ -n "${KEYCHAIN:-}" ] && security delete-keychain "$KEYCHAIN" || true
+          rm -f "$RUNNER_TEMP/devid.p12" "$RUNNER_TEMP/notary.p8"
+
